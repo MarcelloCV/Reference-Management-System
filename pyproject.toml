@@ -1,0 +1,64 @@
+# standard PEP 621 [project] table
+# https://packaging.python.org/en/latest/guides/writing-pyproject-toml/
+
+[project]
+    # distribution name used for `pip install <pkg>` and PyPI listings
+    name = "refmgr"
+    version = "0.1.0"
+    description = "an interactive reference manager CLI with search API integration and implementations of inverted index search algorithm and merge sort algorithm"
+    readme = "README.md"
+    authors = [
+        {name = "Marcello C.V."}
+    ]
+    license-files = [ "LICENSE.txt" ]
+    requires-python = ">=3.12"
+    # list dependencies using standard PyPI names
+    dependencies = [
+        "bm25s>=0.3.17",
+        "click-repl>=0.4.1",
+        "pystemmer>=3.2.1",
+        "questionary>=2.1.1",
+        "rapidfuzz>=3.14.7",
+        "rich>=15.0.0",
+        # maintains compatibility with `click_repl` which expects `TyperOption` to expose `.type`
+        # since it got removed in Typer v0.29.0 as noted in the release note
+        # https://typer.tiangolo.com/release-notes/#0290-2026-11-09
+        "typer>=0.26.0,<0.29.0",
+]
+
+[project.scripts]
+    refmgr = "main:main"
+
+[project.optional-dependencies]
+semantic = [
+    "fastembed>=0.9.1",
+]
+
+# only needed when spinning up an isolated build env or compiling script dir as an installable library
+# required for `pip install -e .` and `uv pip install -e .`
+[build-system]
+    requires = ["uv_build >= 0.13, <0.14"]
+    build-backend = "uv_build"
+
+# uv_build expects the root to be /src/
+# https://pydevtools.com/handbook/explanation/what-is-the-uv-build-backend/#point-the-backend-at-your-module
+[tool.uv.build-backend]
+    # change the root that uv_build sees to the root
+    module-root = ""
+    module-name = ["main", "models", "database", "lib"]
+
+[tool.uv.sources]
+refmgr = { workspace = true }
+
+[tool.pyrefly]
+project-includes = [
+    "**/*.py*",
+    "**/*.ipynb",
+]
+
+
+# ensure `uv sync` and `uv run` install all optional `refmgr[semantic]` deps during dev
+[dependency-groups]
+dev = [
+    "refmgr[semantic]",
+]
