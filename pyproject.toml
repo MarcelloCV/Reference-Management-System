@@ -4,7 +4,7 @@
 [project]
     # distribution name used for `pip install <pkg>` and PyPI listings
     name = "refmgr"
-    version = "0.1.0"
+    version = "0.2.0"
     description = "an interactive reference manager CLI with search API integration and implementations of inverted index search algorithm and merge sort algorithm"
     readme = "README.md"
     authors = [
@@ -16,14 +16,13 @@
     dependencies = [
         "bm25s>=0.3.17",
         "click-repl>=0.4.1",
-        "pystemmer>=3.2.1",
         "questionary>=2.1.1",
         "rapidfuzz>=3.14.7",
         "rich>=15.0.0",
         # maintains compatibility with `click_repl` which expects `TyperOption` to expose `.type`
         # since it got removed in Typer v0.29.0 as noted in the release note
         # https://typer.tiangolo.com/release-notes/#0290-2026-11-09
-        "typer>=0.26.0,<0.29.0",
+        "typer==0.28.0",
 ]
 
 [project.scripts]
@@ -45,7 +44,7 @@ semantic = [
 [tool.uv.build-backend]
     # change the root that uv_build sees to the root
     module-root = ""
-    module-name = ["main", "models", "database", "lib"]
+    module-name = ["main", "models", "data", "lib"]
 
 [tool.uv.sources]
 refmgr = { workspace = true }
