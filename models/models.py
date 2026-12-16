@@ -3,12 +3,12 @@ from dataclasses import dataclass
 
 @dataclass
 class Tag:
-    # ref_id: int | None
+    # ref_id: int
     name: str
 
 @dataclass
 class Ref:
-    id: int | None
+    id: int
     title: str
     tags: list[Tag] | None
     description: str | None

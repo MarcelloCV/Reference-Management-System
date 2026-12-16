@@ -1,14 +1,13 @@
-# from database import *
-
-# from lib.search import *
-
-# from .bootstrap import bootstrap
+from data import *
+from lib.search import *
 
 from . import cli
+from .bootstrap import bootstrap
+
 
 def main():
-    # bootstrap()
-    # init_db()
+    bootstrap()
+    init_db()
     cli.app()
 
 if __name__ == "__main__":
