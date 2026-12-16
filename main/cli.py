@@ -1,19 +1,19 @@
-from database.connection import add_refs
-from datetime import UTC, datetime, timezone
-from enum import Enum
+from dataclasses import fields
+from enum import Enum, StrEnum
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import questionary
-import requests
 import typer
 from rich.console import Console
-from rich.panel import Panel
-from rich.table import Table
-from typer.core import TyperGroup, TyperOption
-from typer.main import TyperChoice, get_command
+from rich.text import Text
+from typer._click import ClickException
+from typer.rich_utils import rich_format_error
 
-from lib.cli_utils import AppState, session
+from data import UNSET, add_refs, drop_refs, edit_ref, get_refs
+from lib.cli_utils import *
+from lib.preprocessing import merge_sorted
+from lib.search import SearchEngine
 from models.models import Ref, Tag
 
 # from typer.rich_utils import rich_format_error
@@ -29,7 +29,7 @@ app = typer.Typer(
     help="""
     a reference manager tool to search, save, and export references from the web.
     """,
-    context_settings={"help_option_names":["-h", "--help", "-?"]},
+    context_settings={"help_option_names":["-h", "--help"]},
     suggest_commands=True,
     add_completion=True,
     epilog="Interactive mode: run without arguments, then type [bold cyan]:h[/bold cyan] or [bold cyan]help[/bold cyan] for REPL shortcuts.",
@@ -50,139 +50,298 @@ def main(ctx: typer.Context):
 
 
 @app.command()
-def search(ctx: typer.Context, query: str, limit: int = 5):
+def search(
+    ctx: typer.Context,
+    query: Annotated[list[str], typer.Argument(help="search query")],
+    categories: Annotated[list[Search_Category], typer.Option("--category", "-c", help="category of references to search (repeatable)")] = [],
+    limit: Annotated[int, typer.Option("--limit","-n",help="max number of results to show")] = 5
+):
     """search references across the web"""
     state: AppState = ctx.obj
 
-    results = search_web_to_refs(query, limit)
-    display_refs_table(results)
+    query_str = " ".join(query)
 
-    state.items.append(*results)
+    state.refs.clear()
+
+    with console.status("[bold cyan]Fetching references...[/bold cyan]", spinner="dots"):
+        results = search_web_to_refs(query_str, limit, categories)
+
+    display_refs_table(results, title="Web Search Results")
+
+    state.refs = results
+
+    selected = questionary.select("", choices=[
+        "finish", "retry"
+    ], default="finish").ask()
+    if selected == "retry":
+        search(ctx, query, categories, limit)
 
 
 
-def search_web_to_refs(query: str, limit: int):
-    """(AI-assisted)"""
 
-    url = "https://api.firecrawl.dev/v2/search"
-    headers = {"Content-Type": "application/json"}
-    # if api_key := os.getenv("FIRECRAWL_API_KEY"):
-    #     headers["Authorization"] = f"Bearer {api_key}"
+@app.command()
+def save(
+    ctx: typer.Context,
+    ids: Annotated[list[int] | None, typer.Argument(help="the search row ids of the references (ignored when `-i` option)")] = None,
+    interactive: Annotated[bool, typer.Option("--interactive","-i",help="display interactive selector for references in last search (ignores `ids` argument)")] = False
+):
+    """save the references found in last search"""
+    state: AppState = ctx.obj
 
-    # Passing scrapeOptions populates metadata (author, publisher, published date)
-    payload = {
-        "query": query,
-        "limit": limit,
-        "scrapeOptions": {
-            "formats": ["markdown"],
-            "onlyMainContent": True,
-        },
-    }
+    if len(state.refs) == 0:
+        msg = "run [blue]search[/blue] first to fetch references to save"
+        rich_format_error(ClickException(Text.from_markup(msg)))
+        raise typer.Exit(1)
 
-    response = requests.post(url, json=payload, headers=headers, timeout=30)
-    response.raise_for_status()
-    body = response.json()
+    if not ids and not interactive:
+        raise typer.BadParameter(f"Pass at least either -i interactive option or `ids` argument.")
 
-    # v2/search returns results either as a list in `data` or under `data["web"]`
-    raw_data = body.get("data", [])
-    items = raw_data.get("web", []) if isinstance(raw_data, dict) else raw_data
+    if interactive:
+        choices = [
+            questionary.Choice(title=f"{r.id} | {r.title} | {r.publisher} | {r.url}", value=r)
+            for r in state.refs
+        ]
+        selected_rows = questionary.checkbox("Select rows", choices=choices, use_search_filter=True, use_jk_keys=False, instruction="Arrows to move, Space to toggle, Tab to toggle-all, type to filter, Enter to confirm").ask()
 
-    today = datetime.now(UTC).strftime("%Y-%m-%d")
-    refs: list[Ref] = []
+        if not selected_rows:
+            console.print("[yellow]No references selected.[/yellow]")
+            return
 
-    for idx, item in enumerate(items, start=1):
-        meta = item.get("metadata") or {}
+        refs = [r for r in selected_rows]
+        ids = [r.id for r in selected_rows]
 
-        # Extract keywords/tags if present in page metadata
-        raw_keywords = meta.get("keywords")
-        tags = (
-            [Tag(name=k.strip()) for k in raw_keywords.split(",") if k.strip()]
-            if isinstance(raw_keywords, str) and raw_keywords.strip()
-            else None
-        )
+    else:
+        state_ids = [r.id for r in state.refs]
 
-        # Fallback chain for published date across common OpenGraph/meta keys
-        pub_date = (
-            meta.get("publishedTime")
-            or meta.get("article:published_time")
-            or meta.get("dc.date")
-            or meta.get("date")
-        )
-        if isinstance(pub_date, str) and "T" in pub_date:
-            pub_date = pub_date.split("T", 1)[0]
+        for id in ids:
+            if not id in state_ids:
+                raise typer.BadParameter(f"Invalid search row ID {id}: no matching references found in the last search results")
 
-        refs.append(
+        refs = [r for r in state.refs if r.id in ids]
+
+    with console.status("[bold blue]Saving the reference(s)...[/bold blue]", spinner="dots"):
+        if add_refs(refs):
+            console.print(f"[green]Saved reference(s) with search row ID {ids}.[/green]")
+        else:
+            console.print(f"[yellow]Failed to save reference(s) with search row ID {ids}.[/yellow]")
+
+
+
+
+RefFields = StrEnum("RefFields", {f.name: f.name for f in fields(Ref)})
+
+@app.command(name="list")
+def list_(
+    sort_by: Annotated[RefFields, typer.Option("--sort-by","-S",help="field to sort the list by",autocompletion=lambda:list(fields(Ref)))] = RefFields.id
+):
+    """list saved references"""
+
+    ref_dicts = get_refs()
+
+    ref_dicts = merge_sorted(ref_dicts, key=lambda r: r["id"])
+
+    refs = [
+        Ref(
+            **ref_dict # unpack the dict to the dataclass instance
+        ) for ref_dict in ref_dicts
+    ]
+    display_refs_table(refs, title="Saved References")
+
+
+# TODO: fix line 93 in li/search.py first
+# @app.command()
+def find(
+    # at runtime, Typer passes the value of `callback`, which is a list of validated (col, op, typed_val) tuples, into `filters`
+    query: Annotated[str, typer.Argument()],
+    filters: Annotated[list[str] | None, typer.Option("--where", "-w", help="SQL Where clauses to use as filters", callback=validate_sql_filters)] = None,
+    phrase: Annotated[str | None, typer.Option("--phrase","-p",help="positional phrase match")] = None
+):
+    """find saved references"""
+
+    engine = SearchEngine()
+    engine.build_from_db()
+
+    results = engine.search(
+        raw_query=query,
+        exact_phrase=phrase if phrase else None,
+        filters=filters if filters else None
+    )
+
+    for res in results:
+        console.print(res)
+
+
+    # refs = [
+    #     Ref(
+    #         **ref_dict # unpack the dict to the dataclass instance
+    #     ) for ref_dict in ref_dicts
+    # ]
+    # display_refs_table(refs)
+
+@app.command()
+def enrich(
+    ids: Annotated[list[int] | None, typer.Argument(help="ids of the saved references (ignored when -i option)")] = None,
+    interactive: Annotated[bool, typer.Option("--interactive","-i",help="display interactive selector for saved references (ignores `ids` argument)")] = False
+):
+    """enrich the references with metadata from web scraping the pages"""
+
+    saved_refs = get_refs()
+
+    if not ids and not interactive:
+        raise typer.BadParameter(f"Pass at least either -i interactive option or `ids` argument.")
+
+    if interactive:
+        choices = [
+            questionary.Choice(title=f"{r['id']} | {r['title']} | {r['type']} | {r['author']} | {r['publisher']} | {r['published_date']}", value=r)
+            for r in saved_refs
+        ]
+        selected_rows = questionary.checkbox("Multi-select rows", choices=choices, use_search_filter=True, use_jk_keys=False, instruction="Arrows to move, Space to toggle, Tab to toggle-all, type to filter, Enter to confirm" ).ask()
+
+        if not selected_rows:
+            console.print("[yellow]No references selected.[/yellow]")
+            return
+
+        rows = [r for r in selected_rows]
+        refs = [
             Ref(
-                id=idx,
-                title=item.get("title") or meta.get("title") or "Untitled",
-                tags=tags,
-                description=item.get("description") or meta.get("description"),
-                type=meta.get("ogType") or meta.get("og:type") or "webpage",
-                author=meta.get("author") or meta.get("article:author"),
-                publisher=meta.get("ogSiteName") or meta.get("og:site_name"),
-                url=item.get("url") or meta.get("sourceURL"),
-                published_date=pub_date,
-                saved_date=today,
-            )
-        )
+                **r # unpack the dict to the dataclass instance
+            ) for r in rows
+        ]
 
-    return refs
+    else:
+        saved_ids = [r["id"] for r in saved_refs]
 
-def display_refs_table(refs: list[Ref]) -> None:
-    """(AI-assisted)"""
-    table = Table(title="Web Search Results", show_lines=True)
+        for id in ids:
+            if not id in saved_ids:
+                raise typer.BadParameter(f"Invalid ID {id}: no matching references found in the last search results")
 
-    table.add_column("ID", style="cyan", justify="right", no_wrap=True)
-    table.add_column("Title", style="bold white", max_width=32)
-    table.add_column("Type", style="magenta", no_wrap=True)
-    table.add_column("Author / Publisher", style="green", max_width=22)
-    table.add_column("Published", style="yellow", no_wrap=True)
-    table.add_column("Tags", style="blue", max_width=20)
-    table.add_column("URL", style="dim", max_width=30)
+        refs = [
+            Ref(
+                **r # unpack the dict to the dataclass instance
+            ) for r in saved_refs
+            if r["id"] in ids # only include refs with the passed ids
+        ]
 
+
+    # update each matching ref
     for ref in refs:
-        author_pub = " · ".join(filter(None, [ref.author, ref.publisher])) or "-"
-        tag_str = ", ".join(t.name for t in ref.tags) if ref.tags else "-"
+        enriched_ref = enrich_selected_ref(ref)
+        for f in fields(enriched_ref):
+            # assign UNSET to fields to ignore (as edit_ref() nullifies None fields)
+            if not f.name in {'type','author','publisher','published_date','id'}:
+                enriched_ref.__setattr__(f.name, UNSET)
 
-        table.add_row(
-            ref.title,
-            ref.type or "-",
-            author_pub,
-            ref.published_date or "-",
-            tag_str,
-            ref.url or "-",
-        )
+        with console.status("[bold blue]Enriching the references...[/bold blue]", spinner="dots"):
+            edit_ref(enriched_ref)
+
+
+@app.command(name="tag")
+def tag(
+    tags: Annotated[list[str], typer.Option("--tag","-t", help="tag to assign to references (repeatable)")],
+    id: Annotated[int | None, typer.Argument()] = None,
+    interactive: Annotated[bool, typer.Option("--interactive","-i",help="display interactive selector for saved references (ignores `ids` argument)")] = False
+):
+    """Assign tag(s) to references"""
+
+    if not id and not interactive:
+        raise typer.BadParameter(f"Pass at least either -i interactive option or `id` argument.")
+
+    saved_refs = get_refs()
+
+    if not saved_refs:
+        msg = "No references to assign tags to."
+        rich_format_error(ClickException(Text.from_markup(msg)))
+        raise typer.Exit(1)
+
+    if interactive:
+
+        choices = [
+            questionary.Choice(title=f"{r['id']} | {r['title']} | {r['publisher']} | {r['url']}", value=r)
+            for r in saved_refs
+        ]
+        selected_rows = questionary.checkbox("Select rows", choices=choices, use_search_filter=True, use_jk_keys=False, instruction="Arrows to move, Space to toggle, Tab to toggle-all, type to filter, Enter to confirm").ask()
+
+        if not selected_rows:
+            console.print("[yellow]No references selected.[/yellow]")
+            return
+
+        ids = [r["id"] for r in selected_rows]
+
+    else:
+        saved_ids = [r["id"] for r in saved_refs]
+
+        if not id in saved_ids:
+            raise typer.BadParameter(f"Invalid ID {id}: no matching references found in the last search results")
+
+    with console.status("[bold cyan]Assigning tags...[/bold cyan]", spinner="dots"):
+        ref = {} # construct fields
+        ref["id"] = id
+        for f in fields(Ref):
+            # assign UNSET to fields to ignore (as edit_ref() nullifies None fields)
+            if not f.name in {"tags","id"}:
+                ref[f.name] = UNSET
+        ref["tags"] = [Tag(name=n) for n in tags]
+        if edit_ref(**ref): # unpack the ref dict
+            console.print(f"[green]Assigned tags {tags} to reference(s) with ID {id}[/green]")
+        else:
+            console.print(f"[green]Failed to assign tags {tags} to reference(s) with ID {id}[/green]")
+
 
 
 @app.command()
-def save(ctx: typer.Context, id: int):
-    """save the references found in search"""
-    state: AppState = ctx.obj
-    if len(state.items) == 0:
-        console.print("run [blue]search[/blue] first to fetch references to save")
+def delete(
+    ids: Annotated[list[int] | None, typer.Argument(help="ids of the references (ignored when `i` option)")] = None,
+    interactive: Annotated[bool, typer.Option("--interactive","-i",help="display interactive selector for saved references (ignores `ids` argument)")] = False
+):
+    """delete references from collection"""
+
+    saved_refs = get_refs()
+
+    if not ids and not interactive:
+        raise typer.BadParameter(f"Pass at least either -i interactive option or `ids` argument.")
+
+    if not saved_refs:
+        msg = "No references to delete."
+        rich_format_error(ClickException(Text.from_markup(msg)))
+        raise typer.Exit(1)
+
+    if interactive:
+        choices = [
+            questionary.Choice(title=f"{r['id']} | {r['title']} | {r['publisher']} | {r['url']}", value=r)
+            for r in saved_refs
+        ]
+        selected_rows = questionary.checkbox("Select rows", choices=choices, use_search_filter=True, use_jk_keys=False, instruction="Arrows to move, Space to toggle, Tab to toggle-all, type to filter, Enter to confirm").ask()
+
+        if not selected_rows:
+            console.print("[yellow]No references selected.[/yellow]")
+            return
+
+        ids = [r["id"] for r in selected_rows]
+
+    else:
+        saved_ids = [r["id"] for r in saved_refs]
+
+        for id in ids:
+            if not id in saved_ids:
+                raise typer.BadParameter(f"Invalid ID {id}: no matching references found in the last search results")
+
+        ids = [r["id"] for r in saved_refs if r["id"] in ids] # only include ref_ids with the passed ids
+
+    # set default=False so pressing Enter defaults to "No"
+    confirmed: bool | None = questionary.confirm(
+        f"Are you sure you want to delete the reference(s) with ID {ids}?",
+        default=False,
+    ).ask()
+
+    # handle both False ("No") and None (Ctrl+C)
+    if not confirmed:
+        console.print(f"[yellow]Deletion on reference(s) with ID {ids} cancelled.[/yellow]")
         return
 
-    matching_ref: Ref | None = None
-
-    for ref in state.items:
-        if ref.id == id:
-            matching_ref = ref
-            if add_refs([ref]):
-                console.print("[green]successfully added to collection[/green]")
-
-    if not matching_ref:
-        console.print("[red]Please enter the correct ID listed in the result table.[red]")
-        return
-
-
-
-
-
-
-@app.command()
-def list_(ctx: typer.Context):
-    """list added objects"""
-
-    state: AppState = ctx.obj
-
-    console.print(state.items or "[dim]No objects to list[/dim]")
+    with console.status("[bold red]Deleting the references...[/bold red]", spinner="dots"):
+        if drop_refs(ids):
+            console.print(f"[yellow]Deleted reference(s) with ID {ids}.[/yellow]")
+        else:
+            msg = f"[yellow]Failed to delete reference(s) with ID {ids}.[/yellow]"
+            rich_format_error(ClickException(Text.from_markup(msg)))
+            raise typer.Exit(1)
